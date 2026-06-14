@@ -6,10 +6,14 @@ for extracurricular activities at Mergington High School.
 """
 
 from fastapi import FastAPI, HTTPException
+from fastapi import Depends, Header
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
 from pathlib import Path
+from pydantic import BaseModel
+import json
+import secrets
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +22,41 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def load_teacher_credentials() -> dict[str, str]:
+    """Load teacher credentials from the local JSON file."""
+    teachers_file = current_dir / "teachers.json"
+    with open(teachers_file, "r", encoding="utf-8") as file:
+        teacher_data = json.load(file)
+
+    return {
+        teacher["username"]: teacher["password"]
+        for teacher in teacher_data.get("teachers", [])
+    }
+
+
+teacher_credentials = load_teacher_credentials()
+active_sessions: dict[str, str] = {}
+
+
+def get_current_teacher(authorization: str = Header(default="")) -> str:
+    """Validate bearer token and return the teacher username."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    token = authorization.removeprefix("Bearer ").strip()
+    teacher = active_sessions.get(token)
+
+    if teacher is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+    return teacher
 
 # In-memory activity database
 activities = {
@@ -88,9 +127,36 @@ def get_activities():
     return activities
 
 
+@app.post("/auth/login")
+def login(request: LoginRequest):
+    """Authenticate a teacher and create a session token."""
+    expected_password = teacher_credentials.get(request.username)
+    if expected_password != request.password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = secrets.token_urlsafe(32)
+    active_sessions[token] = request.username
+    return {"token": token, "username": request.username}
+
+
+@app.post("/auth/logout")
+def logout(current_teacher: str = Depends(get_current_teacher), authorization: str = Header(default="")):
+    """Invalidate an existing teacher session."""
+    del current_teacher  # The dependency enforces authentication.
+    token = authorization.removeprefix("Bearer ").strip()
+    active_sessions.pop(token, None)
+    return {"message": "Logged out successfully"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    current_teacher: str = Depends(get_current_teacher)
+):
     """Sign up a student for an activity"""
+    del current_teacher  # Teacher authentication is required for this action.
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +177,14 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    current_teacher: str = Depends(get_current_teacher)
+):
     """Unregister a student from an activity"""
+    del current_teacher  # Teacher authentication is required for this action.
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
